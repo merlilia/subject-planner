@@ -1,4 +1,4 @@
-const CACHE_NAME = 'subject-registration-v2';
+const CACHE_NAME = 'subject-registration-v3';
 const APP_SHELL = [
   './',
   './index.html',

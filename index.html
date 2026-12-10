@@ -68,6 +68,7 @@ input:focus,select:focus{border-color:var(--olive);outline:none;box-shadow:0 0 0
 .count{display:inline-grid;place-items:center;min-width:1.5em;height:1.5em;margin-left:.4rem;padding:0 .3em;border-radius:999px;background:var(--tan);color:var(--moss);font-size:.8rem}
 .tab[aria-current="page"] .count{background:var(--cream)}
 .who{display:flex;align-items:center;gap:.7rem;font-size:.95rem}
+.sync-status{font-size:.82rem;color:var(--brown);white-space:nowrap}
 
 /* page */
 .page{max-width:1180px;margin:0 auto;padding:1.5rem clamp(1rem,3vw,2rem) 4rem}
@@ -240,7 +241,7 @@ dialog::backdrop{background:rgba(65,72,51,.45)}
     <button class="tab" data-go="catalog">Available Subjects</button>
     <button class="tab" data-go="calendar">Calendar</button>
   </nav>
-  <div class="who"><span id="whoName"></span><button class="btn ghost small hidden" id="appInstallBtn" type="button">Install app</button><button class="btn ghost small" id="deleteBtn">Delete account</button><button class="btn ghost small" id="logoutBtn">Log out</button></div>
+  <div class="who"><span id="whoName"></span><span id="syncStatus" class="sync-status" role="status" aria-live="polite"></span><button class="btn ghost small hidden" id="appInstallBtn" type="button">Install app</button><button class="btn ghost small" id="deleteBtn">Delete account</button><button class="btn ghost small" id="logoutBtn">Log out</button></div>
 </header>
 
 <main id="app" class="page hidden">
@@ -310,6 +311,7 @@ const HEAD7 = ['Day','Time','Course code & subject','Units','Type','Room','Instr
 const STORE = 'subjreg.v2';
 const YEARNUM = {I:1, II:2, III:3, IV:4};
 let db = {accounts:{}}, me = null, view = 'schedule', filter = 'ALL';
+let remoteSyncEnabled = false, saveQueue = Promise.resolve();
 
 const $ = (s) => document.querySelector(s);
 const esc = (t) => String(t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -320,7 +322,40 @@ SUBJECTS.forEach(x => { x.s = x.days === 'TBA' ? 0 : mins(x.start); x.e = x.days
 const bySlot = (a,b) => (DAYORDER.indexOf(a.days) - DAYORDER.indexOf(b.days)) || a.s - b.s;
 
 function load(){ try { const r = localStorage.getItem(STORE); if (r) db = JSON.parse(r); } catch(e){} if (!db.accounts) db.accounts = {}; }
-function save(){ try { localStorage.setItem(STORE, JSON.stringify(db)); } catch(e){} }
+function syncStatus(message){ $('#syncStatus').textContent = message; }
+async function apiRequest(action, data = {}){
+  const response = await fetch('/.netlify/functions/api', {
+    method:'POST',
+    headers:{'content-type':'application/json'},
+    credentials:'same-origin',
+    body:JSON.stringify({action, ...data})
+  });
+  let result;
+  try { result = await response.json(); }
+  catch { throw new Error('The sync service returned an invalid response.'); }
+  if (!response.ok) {
+    const error = new Error(result.error || 'The sync request failed.');
+    error.code = result.code;
+    throw error;
+  }
+  return result;
+}
+function save(){
+  try { localStorage.setItem(STORE, JSON.stringify(db)); }
+  catch(e){ console.error('Could not save local account data:', e); }
+  if (!me || !remoteSyncEnabled) return;
+  const snapshot = {id:me.id, name:me.name, program:me.program, year:me.year, block:me.block,
+    enrolled:me.enrolled.slice(), waitlist:me.waitlist.slice(), events:(me.events || []).map(event => ({...event}))};
+  saveQueue = saveQueue.catch(() => {}).then(async () => {
+    syncStatus('Syncing…');
+    await apiRequest('save', {account:snapshot});
+    syncStatus('Synced');
+  }).catch(error => {
+    console.error('Could not sync account data:', error);
+    syncStatus('Sync failed');
+    toast(error.message + ' Your latest changes are saved only on this device.');
+  });
+}
 
 // Passwords are never stored as typed, only as a hash. (Everything stays inside this browser.)
 async function hashPw(text){
@@ -628,8 +663,8 @@ $('#seatDialog').addEventListener('click', e => { if (e.target === e.currentTarg
 
 let authMode = 'login';
 const HINTS = {
-  login:  'Use the same student ID, password, year and block you signed up with. Your saved schedule will be waiting.',
-  create: 'First time here? Make an account once. Every block has its own accounts, so pick your own year and block.'
+  login:  'Use the same student ID, password, year and block on each device to sync your account. An internet connection is needed to sign in.',
+  create: 'Create a cloud account once, then use the same student ID, password, year and block on your other devices.'
 };
 function setMode(m){
   authMode = m;
@@ -658,26 +693,57 @@ $('#loginForm').addEventListener('submit', async e => {
   const key = [prog, year, block, id].join('|');                  // one account per ID, program, year AND block
   const hash = await hashPw(key + '|' + pw);
   const old = db.accounts[key];
-  if (create) {
-    if (old) { $('#loginErr').textContent = 'There is already an account for ' + id + ' in ' + where + '. Switch to Log in.'; return; }
-    me = db.accounts[key] = {id:id, name:name, pw:hash, program:prog, year:year, block:block, enrolled:[], waitlist:[], events:[]};
-    toast('Account made! Welcome, ' + name.split(' ')[0] + '.');
-  } else {
-    if (!old) { $('#loginErr').textContent = 'No account found for ' + id + ' in ' + where + '. Check your year and block, or create an account first.'; return; }
-    if (old.pw !== hash) { $('#loginErr').textContent = 'That password does not match ' + id + ' in ' + where + '.'; return; }
-    me = old;
-    me.enrolled = me.enrolled.filter(byId); me.waitlist = me.waitlist.filter(byId);   // load saved schedule
-    toast('Welcome back! Your saved schedule is ready.');
+  $('#loginBtn').disabled = true;
+  try {
+    let result;
+    if (create) {
+      if (old) {
+        $('#loginErr').textContent = 'There is already a local account for ' + id + ' in ' + where + '. Switch to Log in to migrate it.';
+        return;
+      }
+      result = await apiRequest('register', {password:pw, account:{
+        id:id, name:name, program:prog, year:year, block:block, enrolled:[], waitlist:[], events:[]
+      }});
+      me = {...result.account, pw:hash};
+      toast('Account made! Welcome, ' + name.split(' ')[0] + '.');
+    } else {
+      try {
+        result = await apiRequest('login', {id:id, program:prog, year:year, block:block, password:pw});
+      } catch (error) {
+        if (error.code !== 'ACCOUNT_NOT_FOUND') throw error;
+        if (!old || old.pw !== hash) {
+          throw new Error('No cloud account found for ' + id + ' in ' + where + '. Create an account first, or log in on the device that has your existing local account to migrate it.');
+        }
+        result = await apiRequest('register', {password:pw, account:{
+          id:old.id, name:old.name, program:old.program, year:old.year, block:old.block,
+          enrolled:(old.enrolled || []).filter(byId), waitlist:(old.waitlist || []).filter(byId), events:old.events || []
+        }});
+        toast('Your saved account has been moved to cloud sync.');
+      }
+      me = {...result.account, pw:old ? old.pw : undefined};
+      me.enrolled = me.enrolled.filter(byId);
+      me.waitlist = me.waitlist.filter(byId);
+      toast('Welcome back! Your saved schedule is synced.');
+    }
+    me.events = me.events || [];
+    db.accounts[key] = me;
+    remoteSyncEnabled = true;
+    calReset();
+    save();
+    $('#loginForm').reset();
+    setMode('login');
+    $('#welcome').classList.add('hidden');
+    $('#appbar').classList.remove('hidden');
+    $('#app').classList.remove('hidden');
+    setView('schedule');
+  } catch (error) {
+    console.error('Account sign-in failed:', error);
+    $('#loginErr').textContent = error instanceof TypeError
+      ? 'Could not reach the sync service. Check your connection and try again.'
+      : error.message;
+  } finally {
+    $('#loginBtn').disabled = false;
   }
-  me.events = me.events || [];
-  calReset();
-  save();
-  $('#loginForm').reset();
-  setMode('login');
-  $('#welcome').classList.add('hidden');
-  $('#appbar').classList.remove('hidden');
-  $('#app').classList.remove('hidden');
-  setView('schedule');
 });
 
 $('#deleteBtn').addEventListener('click', () => {
@@ -690,16 +756,27 @@ $('#delDialog').addEventListener('click', e => { if (e.target === e.currentTarge
 $('#delForm').addEventListener('submit', async e => {
   e.preventDefault();
   const key = [me.program, me.year, me.block, me.id].join('|');
-  const hash = await hashPw(key + '|' + $('#delPass').value);
-  if (hash !== me.pw) { $('#delErr').textContent = 'That password is not right.'; return; }
-  delete db.accounts[key]; save();
-  $('#delDialog').close();
-  $('#logoutBtn').click();                       // back to the welcome screen
-  toast('Your account was deleted.');
+  try {
+    await apiRequest('delete', {password:$('#delPass').value});
+    delete db.accounts[key];
+    remoteSyncEnabled = false;
+    save();
+    $('#delDialog').close();
+    $('#logoutBtn').click();
+    toast('Your account was deleted.');
+  } catch (error) {
+    $('#delErr').textContent = error.message;
+  }
 });
 
-$('#logoutBtn').addEventListener('click', () => {
+$('#logoutBtn').addEventListener('click', async () => {
+  if (remoteSyncEnabled) {
+    try { await apiRequest('logout'); }
+    catch (error) { console.error('Could not end the cloud session:', error); }
+  }
+  remoteSyncEnabled = false;
   me = null;
+  syncStatus('');
   $('#appbar').classList.add('hidden');
   $('#app').classList.add('hidden');
   $('#welcome').classList.remove('hidden');
